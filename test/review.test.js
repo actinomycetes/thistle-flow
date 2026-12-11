@@ -635,3 +635,13 @@ test('autoGatePolygon closes cleanly for populations touching plot borders', () 
     assert.ok(inside > 0.85 * ux.length, `polygon at x=${cx} captured ${inside}/${ux.length}`);
   }
 });
+
+test('zero spillover coefficients keep independent channels finite', () => {
+  const fcs = writeFCS({
+    names: ['A', 'B'], columns: [[NaN, 1], [7, 8]],
+    extraText: { $SPILLOVER: '2,A,B,1,0,0,1' },
+  });
+  const sample = new Sample(parseFCS(fcs)[0]);
+  assert.deepEqual([...sample.column('B')], [7, 8]);
+  assert.deepEqual([...sample.column('A')], [NaN, 1]);
+});

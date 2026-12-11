@@ -1534,3 +1534,62 @@ test('layout dot gates, size sliders, batch subset and colour scheme', async () 
   assert.equal((await state()).color, '#123456');
   await page.close();
 });
+
+test('opening workspaces preserves the selected datasets, same-named samples and the previous analysis', { timeout: 40000 }, async () => {
+  const { writeFCS } = await import('../../js/fcs.js');
+  const makeFcs = v => Buffer.from(writeFCS({
+    names: ['A', 'B'], columns: [[v], [5]], extraText: { $NEXTDATA: '00000000' },
+  }));
+  const first = makeFcs(10);
+  first.write(String(first.length).padStart(8, '0'), first.indexOf('$NEXTDATA|') + '$NEXTDATA|'.length);
+  const multi = Buffer.concat([first, makeFcs(20)]);
+  const file = (name, buffer) => ({ name, buffer, mimeType: 'application/octet-stream' });
+  browser = browser || await chromium.launch();
+  const page = await browser.newPage({ acceptDownloads: true });
+  await page.addInitScript(() => { window.showSaveFilePicker = undefined; });
+  try {
+    await page.goto(BASE + '/?nosession');
+    await page.setInputFiles('#fileInput', [file('multi.fcs', multi), file('same.fcs', makeFcs(30)), file('same.fcs', makeFcs(40))]);
+    await page.waitForFunction(() => window.thistleFlow.ws.samples.length === 4);
+    await page.getByTitle('Remove sample', { exact: true }).first().click();
+    await page.evaluate(() => {
+      const app = window.thistleFlow;
+      const ws = app.ws;
+      ws.samples[1].rename('First same-name sample');
+      ws.samples[2].rename('Second same-name sample');
+      ws.figures = [{ id: 'f', kind: 'overlay-hist', x: 'A', series: ws.samples.map(s => ({ sampleId: s.id })) }];
+      const gate = { id: 'g', type: 'interval', x: 'A', x0: 0, x1: 100, name: 'Keep me' };
+      ws.engine.add(gate);
+      app.setGateGeometry(gate, { ...gate, x0: 45 }, ws.samples[2]);
+      app.renderAll();
+    });
+    await page.click('#btnSaveWs');
+    const [download] = await Promise.all([page.waitForEvent('download'), page.click('#modalBody button.primary')]);
+    await page.reload();
+    await page.setInputFiles('#wsInput', await download.path());
+    await page.waitForFunction(() => window.thistleFlow.ws.samples.length >= 3);
+    const restored = await page.evaluate(() => {
+      const { ws } = window.thistleFlow;
+      return {
+        samples: ws.samples.map(s => [s.name, s.raw[0][0], ws.engine.population(s, 'g').count]),
+        series: ws.figures[0].series.map(se => ws.sampleById(se.sampleId).raw[0][0]),
+      };
+    });
+    assert.deepEqual(restored, {
+      samples: [['multi.fcs [2]', 20, 1], ['First same-name sample', 30, 1], ['Second same-name sample', 40, 0]],
+      series: [20, 30, 40],
+    });
+
+    const incoming = await page.evaluate(() => {
+      const { ws } = window.thistleFlow;
+      ws.engine.get('g').name = 'Unsaved gate';
+      ws.commit();
+      const data = ws.serialize();
+      return { ...data, name: 'Partial match', gates: [], samples: [data.samples[0], { key: 'other.fcs', file: 'other.fcs' }] };
+    });
+    await page.setInputFiles('#wsInput', file('partial.tflow', Buffer.from(JSON.stringify(incoming))));
+    await page.waitForFunction(() => window.thistleFlow.ws.name === 'Partial match');
+    const previous = await page.evaluate(() => window.thistleFlow.workspaces[0].engine.get('g')?.name);
+    assert.equal(previous, 'Unsaved gate');
+  } finally { await page.close(); }
+});

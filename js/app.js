@@ -9,7 +9,7 @@ import { renderSVG, renderPDF } from './vector.js';
 import { demoFiles } from './demo.js';
 import { $, $$, h, uid, esc, safeName, dateStamp, toast, openModal, closeModal, modalOpen, choose, popover, closePopover, doneButton, trackDrag, saveFile, saveDialog, pickFile, pickFiles, onDoubleTap, IS_IOS, exportScale } from './ui.js';
 import { createZip, readZip, isZip } from './zip.js';
-import { Workspace, FILE_EXT, fileFormat, checkThistleFlowFile } from './workspace.js';
+import { Workspace, FILE_EXT, checkThistleFlowFile } from './workspace.js';
 // Files that "Load workspace" / "Apply template" accept: .tflow, and the older .json / .zip
 const OPEN_ACCEPT = '.tflow,.json,.zip';
 import { renderProperties } from './properties.js';
@@ -150,13 +150,17 @@ async function closeWorkspace(ws) {
 const EMBEDDED = (() => { try { return window.top !== window.self; } catch { return true; } })();
 const KEEP = !EMBEDDED && sessionSupported() && !/[?&]nosession\b/.test(location.search);
 const fileKeys = new WeakMap(); // sample.source -> key of its stored copy
-const storedKeys = new Set();   // keys written (or read) in this page
-let restoreDone = !KEEP, keptJSON = null, keepT = null, keepBusy = false, keepWarned = false;
+let restoreDone = !KEEP, keptJSON = null, keepT = null, keepBusy = false, keepWarned = false, keptChangedElsewhere = false;
+const keptSessionChannel = KEEP && typeof BroadcastChannel === 'function' ? new BroadcastChannel('thistle-flow-session') : null;
+if (keptSessionChannel) keptSessionChannel.onmessage = () => { keptChangedElsewhere = true; };
 
 function sessionMeta() {
   const workspaces = app.workspaces.map(ws => ({
     data: (({ saved, ...d }) => d)(ws.serialize()), // without the save time, so an unchanged workspace compares equal
-    files: ws.sourceFiles().map(f => { if (!fileKeys.has(f)) fileKeys.set(f, uid('f')); return { key: fileKeys.get(f), name: f.name }; }),
+    files: [...ws.sourceEntries()].map(([f, sampleKeys]) => {
+      if (!fileKeys.has(f)) fileKeys.set(f, uid('f'));
+      return { key: fileKeys.get(f), name: f.name, sampleKeys };
+    }),
     dirty: !!ws.dirty,
   }));
   return { workspaces, active: Math.max(0, app.workspaces.indexOf(app.ws)), appVersion: APP_VERSION };
@@ -164,7 +168,7 @@ function sessionMeta() {
 // true when what is on screen is already kept (so leaving the page loses nothing)
 function sessionKept() {
   if (!KEEP || !restoreDone) return false;
-  try { return !keepBusy && keptJSON === JSON.stringify(sessionMeta()); } catch { return false; }
+  try { return !keepBusy && !keptChangedElsewhere && keptJSON === JSON.stringify(sessionMeta()); } catch { return false; }
 }
 async function keepNow() {
   if (!KEEP || !restoreDone) return;
@@ -172,13 +176,14 @@ async function keepNow() {
   let meta, json;
   try { meta = sessionMeta(); json = JSON.stringify(meta); } catch (err) { console.warn(err); return; }
   if (json === keptJSON) return;
-  const newFiles = new Map();
-  app.workspaces.forEach(ws => ws.sourceFiles().forEach(f => { const k = fileKeys.get(f); if (!storedKeys.has(k)) newFiles.set(k, f.data); }));
+  const sources = new Map();
+  app.workspaces.forEach(ws => ws.sourceFiles().forEach(f => sources.set(fileKeys.get(f), f.data)));
   keepBusy = true;
   try {
-    await writeSession({ ...meta, savedAt: Date.now() }, newFiles);
-    newFiles.forEach((_, k) => storedKeys.add(k));
+    await writeSession({ ...JSON.parse(json), savedAt: Date.now() }, sources);
     keptJSON = json;
+    keptChangedElsewhere = false;
+    keptSessionChannel?.postMessage('saved');
   } catch (err) {
     console.warn('Could not keep the session in this browser', err);
     if (!keepWarned) { keepWarned = true; toast('This browser could not keep a copy of your work (storage full or blocked). Save the workspace to keep it.', true); }
@@ -208,10 +213,12 @@ async function restoreSession() {
         app.workspaces.push(ws);
         const byBuffer = new Map();
         const items = w.files.filter(f => kept.files.has(f.key)).map(f => {
-          const buffer = bufferOf(kept.files.get(f.key)); byBuffer.set(buffer, f.key); return { name: f.name, buffer };
+          const buffer = bufferOf(kept.files.get(f.key));
+          byBuffer.set(buffer, f.key);
+          return { name: f.name, buffer, sampleKeys: Workspace.storedSampleKeys(w.data, f) };
         });
         errors.push(...addSamples(ws, items).errors);
-        ws.samples.forEach(s => { const k = s.source && byBuffer.get(s.source.data.buffer); if (k) { fileKeys.set(s.source, k); storedKeys.add(k); } });
+        ws.samples.forEach(s => fileKeys.set(s.source, byBuffer.get(s.source.data.buffer)));
         ws.deserialize(w.data);
         ws.rebase(); ws.dirty = !!w.dirty;
       }
@@ -247,8 +254,11 @@ function showRestoreNote(savedAt, besides = false) {
 async function startFresh() {
   if (app.workspaces.some(w => w.samples.length || w.engine.list().length) &&
     !confirm('Close all workspaces and start with an empty one? Anything not saved as a .tflow file will be lost.')) return;
-  try { await clearSession(); } catch (err) { console.warn(err); }
-  storedKeys.clear(); keptJSON = null;
+  try {
+    await clearSession();
+    keptSessionChannel?.postMessage('cleared');
+  } catch (err) { console.warn(err); }
+  keptJSON = null;
   app.workspaces = [];
   newWorkspace('Workspace 1');
 }
@@ -277,20 +287,28 @@ function redo() {
 }
 
 // ---------- loading ----------
-// Parse FCS files into a workspace (no rendering). keyFor(name) can force the sample key
-// (used when a missing file is located under a different name). Returns { added, errors }.
-function addSamples(ws, items, keyFor) {
+// Parse FCS files into a workspace (no rendering). An optional dataset index to sample key
+// mapping selects the datasets referenced by a workspace and restores their saved keys.
+function addSamples(ws, items) {
   const errors = [], added = [];
-  for (const { name, buffer } of items) {
+  const usedKeys = new Set(ws.samples.map(s => s.key));
+  for (const { name, buffer, sampleKeys } of items) {
     try {
       const source = { name, data: new Uint8Array(buffer) };
-      for (const ds of parseFCS(buffer, name)) {
-        if (!ds.events) { errors.push(`${name}: no events`); continue; }
-        const s = new Sample(ds);
-        s.source = source;
-        const k = keyFor?.(ds.name);
-        if (k) s.key = k;
-        ws.samples.push(s); added.push(s);
+      const datasets = parseFCS(buffer, name);
+      for (const ds of datasets) {
+        const savedKey = sampleKeys?.[ds.dataset];
+        if (sampleKeys && !savedKey) continue;
+        if (!ds.events) { errors.push(`${ds.name}: no events`); continue; }
+        const sample = new Sample(ds);
+        sample.source = source;
+        sample.key = savedKey ?? ds.name;
+        while (usedKeys.has(sample.key)) sample.key = `${ds.name} (${uid('')})`;
+        usedKeys.add(sample.key);
+        ws.samples.push(sample); added.push(sample);
+      }
+      if (sampleKeys && Object.keys(sampleKeys).some(i => !datasets[i])) {
+        errors.push(`${name}: the file does not contain every requested dataset`);
       }
     } catch (err) { console.error(err); errors.push(`${name}: ${err.message}`); }
   }
@@ -1936,16 +1954,17 @@ const fmtMB = n => (n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e8 ? 0 : 1)} MB` : `${
 
 // Workspace + original FCS files in one zip: workspace.json, fcs/<file>
 async function workspaceBundle(ws) {
-  const files = ws.sourceFiles();
-  const used = new Set(), entryOf = new Map();
-  for (const f of files) {
-    let name = `fcs/${f.name}`, k = 2;
-    while (used.has(name.toLowerCase())) name = `fcs/${f.name.replace(/(\.[^.]*)?$/, m => ` (${k++})${m}`)}`;
-    used.add(name.toLowerCase()); entryOf.set(f, name);
-  }
   const data = ws.serialize();
-  data.files = files.map(f => ({ entry: entryOf.get(f), name: f.name }));
-  return createZip([{ name: 'workspace.json', data: JSON.stringify(data, null, 1) }, ...files.map(f => ({ name: entryOf.get(f), data: f.data }))]);
+  const used = new Set(), entries = [];
+  data.files = [];
+  for (const [f, sampleKeys] of ws.sourceEntries()) {
+    let entry = `fcs/${f.name}`, k = 2;
+    while (used.has(entry.toLowerCase())) entry = `fcs/${f.name.replace(/(\.[^.]*)?$/, m => ` (${k++})${m}`)}`;
+    used.add(entry.toLowerCase());
+    data.files.push({ entry, name: f.name, sampleKeys });
+    entries.push({ name: entry, data: f.data });
+  }
+  return createZip([{ name: 'workspace.json', data: JSON.stringify(data, null, 1) }, ...entries]);
 }
 
 app.saveWorkspace = async (ws = app.ws) => {
@@ -1966,14 +1985,23 @@ app.saveWorkspace = async (ws = app.ws) => {
   return name;
 };
 
-// Pick the tab to load a workspace into: the current one if it is empty or already holds
-// these samples, otherwise a new tab.
+const workspaceIsEmpty = ws => !(ws.samples.length || ws.engine.list().length || ws.figures.length || ws.plots.length);
+
+// A workspace without embedded FCS files can reuse the current tab if its full sample list matches.
 function targetWorkspace(data) {
   const ws = app.ws;
-  const keys = Workspace.savedKeys(data);
-  const matches = keys.filter(k => ws.samples.some(s => s.key === k || s.name === k));
-  if (!ws.samples.length || matches.length) return ws;
-  return newWorkspace(data.name);
+  if (workspaceIsEmpty(ws)) return ws;
+  const saved = Workspace.savedSamples(data);
+  const current = new Map(ws.samples.map(s => [s.key, s]));
+  const exactMatch = saved.length > 0 && saved.length === ws.samples.length
+    && new Set(saved.map(s => s.key)).size === saved.length && saved.every(({ key, file, dataset }) => {
+      const sample = current.get(key);
+      return sample && sample.fileName === file && sample.dataset === dataset;
+    });
+  if (!exactMatch) return newWorkspace(data.name);
+  ws.commit();
+  if (ws.dirty && !confirm(`Replace the current analysis in “${ws.name}”? It has unsaved changes.`)) return null;
+  return ws;
 }
 
 async function loadWorkspaceFile(file) {
@@ -1984,6 +2012,7 @@ async function loadWorkspaceFile(file) {
     checkThistleFlowFile(data); // e.g. a Thistle Plot project: say which app opens it
     if (data.kind === 'template') return applyTemplateData(data);
     const ws = targetWorkspace(data);
+    if (!ws) return;
     const missing = ws.deserialize(data);
     ws.rebase(); ws.dirty = false;
     renderAll();
@@ -2001,24 +2030,28 @@ async function loadBundle(u8) {
   if (!wsEntry) throw new Error('this is not a Thistle Flow workspace (no workspace.json inside)');
   const data = JSON.parse(new TextDecoder().decode(wsEntry.data));
   checkThistleFlowFile(data);
-  const ws = app.ws.samples.length ? newWorkspace(data.name) : app.ws;
-  const names = new Map((data.files || []).map(f => [f.entry, f.name]));
-  const items = entries.filter(e => e.name.startsWith('fcs/')).map(e => ({ name: names.get(e.name) || e.name.slice(4), buffer: bufferOf(e.data) }));
+  const ws = workspaceIsEmpty(app.ws) ? app.ws : newWorkspace(data.name);
+  const manifest = new Map((data.files || []).map(f => [f.entry, f]));
+  const items = entries.filter(e => e.name.startsWith('fcs/')).map(e => {
+    const file = manifest.get(e.name) || { name: e.name.slice(4) };
+    return { name: file.name, buffer: bufferOf(e.data), sampleKeys: Workspace.storedSampleKeys(data, file) };
+  });
   const { errors } = addSamples(ws, items);
   const missing = ws.deserialize(data);
   ws.rebase(); ws.dirty = false;
   renderAll();
+  if (missing.length) locateDialog(ws, data, missing);
   if (errors.length) toast('Could not read: ' + errors.join('; '), true);
-  else if (missing.length) locateDialog(ws, data, missing);
-  else toast(`Workspace “${ws.name}” opened with ${ws.samples.length} sample(s)`);
+  else if (!missing.length) toast(`Workspace “${ws.name}” opened with ${ws.samples.length} sample(s)`);
 }
 
 // Missing FCS files: browsers cannot open files next to the workspace on their own, so the user
 // picks the folder (all matching file names are loaded) or each file (any name).
 function locateDialog(ws, data, missingKeys) {
   const want = new Set(missingKeys);
-  const fileOf = new Map((fileFormat(data) >= 2 ? data.samples || [] : []).map(e => [e.key, e.file || e.key.replace(/ \[\d+\]$/, '')]));
-  const baseOf = k => (fileOf.get(k) || k.replace(/ \[\d+\]$/, '')).toLowerCase();
+  const saved = Workspace.savedSamples(data);
+  const sampleOf = new Map(saved.map(sample => [sample.key, sample]));
+  const baseOf = sample => sample.file.toLowerCase();
   const body = h('div');
   const finish = msg => {
     const still = ws.deserialize(data);
@@ -2031,13 +2064,24 @@ function locateDialog(ws, data, missingKeys) {
   };
   const loadMatching = async files => {
     const fcs = files.filter(f => /\.(fcs|lmd)$/i.test(f.name));
-    const byName = new Map(fcs.map(f => [f.name.toLowerCase(), f]));
-    const pick = new Set();
-    for (const k of want) { const f = byName.get(baseOf(k)); if (f) pick.add(f); }
-    if (!pick.size) { toast(`None of the ${fcs.length} FCS file(s) there has a matching name`, true); return; }
-    const { errors } = addSamples(ws, await readFiles([...pick]));
+    const items = [];
+    for (const file of fcs) {
+      const name = file.name.toLowerCase();
+      const matching = saved.filter(s => baseOf(s) === name);
+      const sharedName = new Set(matching.map(s => s.source)).size > 1
+        || new Set(matching.map(s => s.dataset)).size !== matching.length
+        || fcs.filter(f => f.name.toLowerCase() === name).length > 1;
+      if (sharedName) continue;
+      const missing = matching.filter(s => want.has(s.key));
+      if (!missing.length) continue;
+      const buffer = await file.arrayBuffer();
+      const sampleKeys = Object.fromEntries(missing.filter(s => want.has(s.key)).map(s => [s.dataset, s.key]));
+      items.push({ name: file.name, buffer, sampleKeys });
+    }
+    if (!items.length) { toast('No unique filename matches. Use Choose… next to each sample with a shared filename.', true); return; }
+    const { added, errors } = addSamples(ws, items);
+    finish(`Loaded ${added.length} sample(s)`);
     if (errors.length) toast('Could not load: ' + errors.join('; '), true);
-    finish(`Loaded ${pick.size} file(s)`);
   };
   const draw = () => {
     body.replaceChildren(
@@ -2046,16 +2090,16 @@ function locateDialog(ws, data, missingKeys) {
         h('b', {}, 'Choose the folder'), ' that holds the FCS files (every file with a matching name is loaded), or choose each file. A file with a different name can be assigned with ', h('b', {}, 'Choose…'), '.'),
       want.size ? h('table', { class: 'prop-table', style: 'max-width:560px' },
         h('tr', {}, h('th', {}, 'Missing sample'), h('th', {}, 'Expected file'), h('th', {})),
-        [...want].map(k => h('tr', {}, h('td', {}, k), h('td', { class: 'hint' }, fileOf.get(k) || k.replace(/ \[\d+\]$/, '')),
+        [...want].map(k => h('tr', {}, h('td', {}, sampleOf.get(k).label), h('td', { class: 'hint' }, sampleOf.get(k).file),
           h('td', {}, h('button', { class: 'btn small', onclick: async () => {
             const f = await pickFile('.fcs,.FCS,.lmd,.LMD');
             if (!f) return;
-            const { errors } = addSamples(ws, await readFiles([f]), name => {
-              const m = / \[(\d+)\]$/.exec(k), dm = / \[(\d+)\]$/.exec(name);
-              return (m ? m[1] : '1') === (dm ? dm[1] : '1') ? k : null; // assign the matching dataset to this key
-            });
+            const sample = sampleOf.get(k);
+            const buffer = await f.arrayBuffer();
+            if (!want.has(k)) return;
+            const { added, errors } = addSamples(ws, [{ name: f.name, buffer, sampleKeys: { [sample.dataset]: k } }]);
+            if (added.length) finish(`Assigned ${f.name} to ${sample.label}`);
             if (errors.length) toast('Could not load: ' + errors.join('; '), true);
-            finish(`Assigned ${f.name} to ${k}`);
           } }, 'Choose…'))))) : h('p', {}, 'All samples found.'),
       h('div', { class: 'row', style: 'justify-content:flex-end;margin-top:10px' },
         IS_IOS ? null : h('button', { class: 'btn primary', onclick: async () => loadMatching(await pickFiles({ folder: true })) }, '📂 Choose folder…'), // no folder picking on iPad
@@ -2067,20 +2111,18 @@ function locateDialog(ws, data, missingKeys) {
 }
 
 // Swap a sample's data file, keeping its identity (gates, figures, edits) where the channels allow
-async function replaceSampleFile(ws, old, file, key) {
+async function replaceSampleFile(ws, old, file) {
   try {
     const buffer = await file.arrayBuffer();
     const sets = parseFCS(buffer, file.name);
-    const m = / \[(\d+)\]$/.exec(old.key);
-    const ds = sets[m ? Math.min(sets.length, +m[1]) - 1 : 0];
+    const ds = sets[Math.min(old.dataset, sets.length - 1)];
     const ns = new Sample(ds);
     ns.id = old.id;
     ns.source = { name: file.name, data: new Uint8Array(buffer) };
-    if (key) ns.key = key;
+    ns.key = old.key;
     if (old.spill && old.spill.names.every(c => ns.hasChannel(c))) { ns.setSpill(old.spill); ns.setCompEnabled(old.compEnabled); }
     ns.applyEdits({ ...old.edits, name: null });
     const missingCh = old.channelNames.filter(c => !ns.hasChannel(c));
-    if (ns.key !== old.key) for (const g of ws.engine.list()) if (g.overrides?.[old.key]) { g.overrides[ns.key] = g.overrides[old.key]; delete g.overrides[old.key]; }
     ws.samples[ws.samples.indexOf(old)] = ns;
     ws.engine.invalidate(old.id);
     ws.refreshAutoTransforms();
