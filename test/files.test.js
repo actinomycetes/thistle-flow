@@ -31,10 +31,21 @@ test('files saved by earlier versions (ThistleFlow .json/.zip, FlowLite) still o
   const ws = new Workspace('X'); const [ds] = parseFCS(makeDemoFile('a.fcs', 0.3, 5, 3000), 'a.fcs'); ws.samples.push(new Sample(ds));
   assert.deepEqual(ws.deserialize(old), []);
   assert.equal(ws.engine.get('g').name, 'Cells');
-  assert.equal(fileFormat(old), 2); assert.equal(fileFormat({ app: 'FlowLite' }), 1); assert.equal(fileFormat(now), 3);
+  const formatThree = { ...now, format: 3, samples: [{ key: 'a.fcs', file: 'a.fcs' }] };
+  assert.deepEqual(ws.deserialize(formatThree), []);
+  assert.equal(fileFormat(old), 2); assert.equal(fileFormat({ app: 'FlowLite' }), 1); assert.equal(fileFormat(now), 4);
   const tpl = { ...ws1().template(), app: 'ThistleFlow', version: 1 }; delete tpl.format;
   assert.doesNotThrow(() => new Workspace('Y').applyTemplate(tpl, ['#000']));
   assert.doesNotThrow(() => checkThistleFlowFile({ app: 'FlowLite' }));
+});
+
+test('legacy bundles and kept sessions infer dataset indices from the saved sample list', () => {
+  const data = {
+    app: 'Thistle Flow', format: 3, kind: 'workspace',
+    samples: [{ key: 'multi.fcs [2]', file: 'multi.fcs' }, { key: 'other.fcs', file: 'other.fcs' }],
+  };
+  assert.deepEqual(Workspace.storedSampleKeys(data, { name: 'multi.fcs' }), { 1: 'multi.fcs [2]' });
+  assert.deepEqual(Workspace.storedSampleKeys(data, { name: 'other.fcs' }), { 0: 'other.fcs' });
 });
 
 test('files from other Thistle apps get a plain message naming the right app', () => {

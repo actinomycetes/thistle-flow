@@ -27,7 +27,8 @@ export function invertMatrix(m) {
 export class Sample {
   constructor(ds) {
     this.id = 's' + (++SAMPLE_ID);
-    this.name = ds.name;
+    this.name = this.originalDisplayName = ds.name;
+    this.dataset = ds.dataset ?? 0;
     this.fileName = ds.fileName;
     this.instrument = ds.instrument;
     this.version = ds.version;
@@ -69,7 +70,7 @@ export class Sample {
     return /^\$(BEGIN|END)(DATA|STEXT|ANALYSIS)$|^\$(BYTEORD|DATATYPE|MODE|NEXTDATA|PAR|TOT)$|^\$P\d+[BENRG]$/.test(k);
   }
 
-  rename(name) { this.edits.name = name && name !== this.key ? name : null; this.name = name || this.key; }
+  rename(name) { this.edits.name = name && name !== this.originalDisplayName ? name : null; this.name = name || this.originalDisplayName; }
 
   setKeyword(k, v) {
     k = k.trim().toUpperCase();
@@ -165,7 +166,10 @@ export class Sample {
       for (let k = 0; k < n; k++) row[k] = src[k][e];
       for (let j = 0; j < n; j++) {
         let s = 0;
-        for (let k = 0; k < n; k++) s += row[k] * inv[k][j];
+        for (let k = 0; k < n; k++) {
+          const coefficient = inv[k][j];
+          if (coefficient !== 0) s += row[k] * coefficient;
+        }
         out[j][e] = s;
       }
     }

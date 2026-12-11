@@ -14,9 +14,10 @@ const isScatterOrTime = ch => /^(FSC|SSC|BSC|FS|SS)|TIME|EVENT|WIDTH|^SAMPLEID/i
 // ---- saved files (Thistle suite convention) ----
 // Every file Thistle Flow saves has the extension .tflow (workspaces with or without the FCS files, and
 // templates) and starts with { app: 'Thistle Flow', format: <integer>, appVersion, kind }. A workspace with
-// its FCS files is a zip container (workspace.json + fcs/…) under the same extension; the type is
-// recognised from the contents. Format history: 1 = FlowLite, 2 = 'ThistleFlow' (.json/.zip), 3 = .tflow.
-export const APP_TITLE = 'Thistle Flow', FILE_EXT = 'tflow', FILE_FORMAT = 3;
+// its FCS files is a zip container (workspace.json + fcs/…) under the same extension.
+// Format history: 1 = FlowLite, 2 = 'ThistleFlow' (.json/.zip), 3 = .tflow,
+// 4 = each stored FCS file records its dataset index to sample key mapping.
+export const APP_TITLE = 'Thistle Flow', FILE_EXT = 'tflow', FILE_FORMAT = 4;
 const OWN_APP_NAMES = ['Thistle Flow', 'ThistleFlow', 'FlowLite'];
 const SUITE = { 'Thistle Plot': { what: 'a Thistle Plot project', url: 'https://actinomycetes.github.io/thistle-plot/' } };
 export const fileHeader = kind => ({ app: APP_TITLE, format: FILE_FORMAT, appVersion: APP_VERSION, kind });
@@ -175,28 +176,52 @@ export class Workspace {
   // ---- workspace files (analysis + references to the FCS files, no event data) ----
   serialize() {
     const keyOf = id => this.sampleById(id)?.key;
+    const sourceIds = new Map(this.sourceFiles().map((file, i) => [file, i]));
     return {
       ...fileHeader('workspace'), name: this.name, saved: new Date().toISOString(),
       palette: this.palette, transforms: this.transforms, gates: this.engine.toJSON(), plots: this.plots, displayMax: this.displayMax,
       figures: this.figures.map(f => ({ ...f, series: f.series?.map(se => ({ ...se, sampleKey: keyOf(se.sampleId), sampleId: undefined })) })),
       statsCfg: this.statsCfg,
-      samples: this.samples.map(s => ({ key: s.key, file: s.source?.name || s.fileName, compEnabled: s.compEnabled, spill: s.spill, edits: s.edits })),
+      samples: this.samples.map(s => ({
+        key: s.key, file: s.source?.name || s.fileName, source: sourceIds.get(s.source), dataset: s.dataset,
+        compEnabled: s.compEnabled, spill: s.spill, edits: s.edits,
+      })),
     };
   }
 
-  // Unique original files of the samples, for bundling: [{ name, data }]
-  sourceFiles() {
-    const seen = new Map();
-    for (const s of this.samples) if (s.source && !seen.has(s.source)) seen.set(s.source, s.source);
-    return [...seen.values()];
+  // Group the saved samples by their original FCS bytes and dataset indices.
+  sourceEntries() {
+    const sources = new Map();
+    for (const s of this.samples) {
+      if (!s.source) continue;
+      if (!sources.has(s.source)) sources.set(s.source, {});
+      sources.get(s.source)[s.dataset] = s.key;
+    }
+    return sources;
   }
-  // Keys of the samples a saved workspace refers to
-  static savedKeys(data) { return fileFormat(data) >= 2 ? (data.samples || []).map(e => e.key) : (data.samples || []); }
+  sourceFiles() { return [...this.sourceEntries().keys()]; }
+
+  static savedSamples(data) {
+    const samples = fileFormat(data) >= 2 ? data.samples || [] : (data.samples || []).map(key => ({ key }));
+    return samples.map(({ key, file, dataset, source, edits }) => {
+      const suffix = / \[(\d+)\]$/.exec(key);
+      return {
+        key, file: file || key.replace(/ \[\d+\]$/, ''), source,
+        dataset: dataset ?? (suffix ? Number(suffix[1]) - 1 : 0), label: edits?.name || key,
+      };
+    });
+  }
+  // Legacy bundles and kept sessions did not store dataset indices beside the source files.
+  static storedSampleKeys(data, file) {
+    if (file.sampleKeys) return file.sampleKeys;
+    return Object.fromEntries(Workspace.savedSamples(data).filter(s => s.file === file.name).map(s => [s.dataset, s.key]));
+  }
   // Returns the list of sample keys referenced by the file but not loaded in this workspace
   deserialize(ws) {
     checkThistleFlowFile(ws);
     if (ws.kind === 'template') throw new Error('this is a template; use “Apply template”');
-    const byKey = k => this.samples.find(s => s.key === k || s.name === k);
+    const byKey = k => this.samples.find(s => s.key === k)
+      || (fileFormat(ws) < 4 ? this.samples.find(s => s.name === k) : undefined);
     if (ws.name) this.name = ws.name;
     this.palette = validPalette(ws.palette) ? ws.palette : undefined;
     this.transforms = {};
@@ -225,8 +250,9 @@ export class Workspace {
       missing = (ws.samples || []).filter(n => !byKey(n));
     }
     // restore the saved order of the samples (samples not in the file keep their place at the end)
-    const order = Workspace.savedKeys(ws);
-    const rank = s => { const i = order.findIndex(k => k === s.key || k === s.name); return i < 0 ? order.length : i; };
+    const order = Workspace.savedSamples(ws);
+    const ranks = new Map(order.map(({ key }, i) => [byKey(key), i]));
+    const rank = s => ranks.get(s) ?? order.length;
     this.samples = this.samples.map((s, i) => [s, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([s]) => s);
     this.selectedGate = null; this.selPlots.clear();
     this.engine.invalidate();

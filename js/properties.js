@@ -67,7 +67,7 @@ export function renderProperties(app, root) {
   root.append(h('div', { class: 'prop-head' },
     h('label', {}, 'Sample ', h('select', { onchange: e => { ws.activeId = e.target.value; app.renderAll(); } },
       ws.samples.map(x => h('option', { value: x.id, selected: x === s }, x.name)))),
-    h('label', {}, 'Display name ', editInput(s.name, v => s.rename(v.trim()), { edited: !!s.edits.name, orig: s.key })),
+    h('label', {}, 'Display name ', editInput(s.name, v => s.rename(v.trim()), { edited: !!s.edits.name, orig: s.originalDisplayName })),
     h('span', { class: 'hint' }, `${s.version} · ${s.text['$DATATYPE'] || '?'} data · byte order ${s.text['$BYTEORD'] || '?'} · file ${s.fileName}`),
     h('span', { class: 'grow' }),
     h('button', { class: 'btn', onclick: () => exportAcquisitionCSV(ws) }, 'Export summary CSV (all samples)'),

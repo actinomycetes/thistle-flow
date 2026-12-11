@@ -125,3 +125,29 @@ test('a workspace opened while the kept session is still being read is not repla
   assert.deepEqual(errors, []);
   await ctx.close();
 });
+
+test('a tab can keep its FCS files after another tab starts fresh', { timeout: 30000 }, async () => {
+  browser = browser || await pw.launch();
+  const ctx = await browser.newContext();
+  try {
+    const first = await ctx.newPage();
+    await first.goto(BASE);
+    await first.click('#btnDemo');
+    await waitKept(first);
+    const second = await ctx.newPage();
+    await second.goto(BASE);
+    await second.locator('.restore-note').waitFor();
+    second.once('dialog', d => d.accept());
+    await second.getByRole('button', { name: 'Start fresh' }).click();
+    await second.waitForFunction(() => window.thistleFlow.ws.samples.length === 0);
+    await waitKept(second);
+    await first.evaluate(async () => {
+      const app = window.thistleFlow;
+      app.ws.name = 'Still working';
+      await app.keepNow();
+    });
+    await first.reload();
+    await first.locator('.restore-note').waitFor();
+    assert.deepEqual((await flow(first)).samples, ['Unstimulated.fcs', 'Stim_6h.fcs', 'Stim_24h.fcs']);
+  } finally { await ctx.close(); }
+});

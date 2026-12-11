@@ -233,6 +233,7 @@ export function parseFCS(arrayBuffer, fileName = 'sample.fcs') {
     ds.name = out.length > 1 ? `${fileName} [${i + 1}]` : fileName;
     ds.instrument = [ds.text['$CYT'], ds.text['$CYTSN']].filter(Boolean).join(' ') || 'Unknown cytometer';
     ds.originalName = base;
+    ds.dataset = i;
   });
   return out;
 }

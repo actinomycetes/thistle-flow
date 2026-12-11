@@ -11,6 +11,8 @@ makes a single-file `dist/thistle-flow.html` for offline lab PCs. Data never lea
   scientists (British spelling is fine).
 - Everything is **beta 0.x**. Do not call it validated; Help says results must be spot-checked.
 - Statistics use compensated, untransformed values; gate membership is tested in the displayed (transformed) space.
+  Rectangles and range gates store a `snap` flag per edge, and polygons store one pair per vertex. Only flagged
+  coordinates extend to capture events piled on a plot axis. Finite gate boundaries stay finite when scales change.
 - `localStorage` only for per-viewer preferences (theme, pane sizes). Analyses are saved as `.tflow` workspace / template files (see Thistle suite conventions).
 - **Kept session (v0.19.0, as in Thistle Notebook):** the open workspaces and their FCS files are also copied to IndexedDB
   (`js/session.js`, database `thistle-flow-session`: `kv/session` + `files/<key>`, each file stored once) about 0.8 s
@@ -35,7 +37,9 @@ makes a single-file `dist/thistle-flow.html` for offline lab PCs. Data never lea
   "kind": "workspace" | "template", ...}` (`fileHeader()` in `js/workspace.js`). A workspace with its FCS files is a zip
   container under the same extension (`workspace.json` + `fcs/…`); the type is recognised from the contents
   (zip magic bytes, then `kind`). Bump `FILE_FORMAT` when the saved structure changes. Format history: 1 = FlowLite,
-  2 = `ThistleFlow` `.json`/`.zip` (stored as `version`), 3 = `.tflow`.
+  2 = `ThistleFlow` `.json`/`.zip` (stored as `version`), 3 = `.tflow`, 4 = dataset indices and unique sample keys.
+  Each stored FCS file maps its zero-based dataset indices to sample keys. Saved sample keys link gates and figures
+  to the same sample even when two FCS files share a filename or a file is replaced.
 - **Keep opening older files**: `.json`/`.zip` with `app: 'ThistleFlow'` or `'FlowLite'` (`fileFormat()` reads
   `format`, or `version` before format 3). Never drop this.
 - **Files from other Thistle apps** get a plain message, not a parse error (`checkThistleFlowFile()`), e.g.

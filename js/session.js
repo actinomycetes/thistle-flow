@@ -21,31 +21,28 @@ const done = t => new Promise((res, rej) => { t.oncomplete = res; t.onerror = ()
 
 export const sessionSupported = () => { try { return typeof indexedDB !== 'undefined' && !!indexedDB; } catch { return false; } };
 
-// meta: { workspaces: [{ data, files: [{ key, name }], dirty }], active, savedAt, appVersion }
-// newFiles: Map key -> Uint8Array not stored yet; every other stored file not listed in meta is removed.
-export async function writeSession(meta, newFiles) {
+// meta: { workspaces: [{ data, files: [{ key, name, sampleKeys }], dirty }], active, savedAt, appVersion }
+// sources holds every file referenced by meta. Check what is already stored in this transaction because
+// another browser tab may have removed a file since this tab last kept its workspace.
+export async function writeSession(meta, sources) {
   const t = (await db()).transaction(['kv', 'files'], 'readwrite');
   const fs = t.objectStore('files');
-  for (const [k, v] of newFiles) fs.put(v, k);
-  const keep = new Set(meta.workspaces.flatMap(w => w.files.map(f => f.key)));
-  const keys = await req(fs.getAllKeys());
-  for (const k of keys) if (!keep.has(k)) fs.delete(k);
+  const keys = new Set(await req(fs.getAllKeys()));
+  for (const [k, v] of sources) if (!keys.has(k)) fs.put(v, k);
+  for (const k of keys) if (!sources.has(k)) fs.delete(k);
   t.objectStore('kv').put(meta, 'session');
   return done(t);
 }
 
 // Returns { meta, files: Map key -> Uint8Array } or null when nothing is kept.
 export async function readSession() {
-  const d = await db();
-  const meta = await req(d.transaction('kv').objectStore('kv').get('session'));
+  const t = (await db()).transaction(['kv', 'files']);
+  const meta = await req(t.objectStore('kv').get('session'));
   if (!meta?.workspaces?.length) return null;
-  const fs = d.transaction('files').objectStore('files');
-  const files = new Map();
-  for (const w of meta.workspaces) for (const f of w.files) if (!files.has(f.key)) {
-    const v = await req(fs.get(f.key));
-    if (v) files.set(f.key, v);
-  }
-  return { meta, files };
+  const fs = t.objectStore('files');
+  const keys = new Set(meta.workspaces.flatMap(w => w.files.map(f => f.key)));
+  const entries = await Promise.all([...keys].map(async k => [k, await req(fs.get(k))]));
+  return { meta, files: new Map(entries.filter(([, bytes]) => bytes)) };
 }
 
 export async function clearSession() {
