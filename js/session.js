@@ -21,6 +21,11 @@ const done = t => new Promise((res, rej) => { t.oncomplete = res; t.onerror = ()
 
 export const sessionSupported = () => { try { return typeof indexedDB !== 'undefined' && !!indexedDB; } catch { return false; } };
 
+export function openSessionChannel() {
+  try { return typeof BroadcastChannel === 'function' ? new BroadcastChannel(DB) : null; }
+  catch { return null; } // A browser can expose the API but deny messaging for this page.
+}
+
 // meta: { workspaces: [{ data, files: [{ key, name, sampleKeys }], dirty }], active, savedAt, appVersion }
 // sources holds every file referenced by meta. Check what is already stored in this transaction because
 // another browser tab may have removed a file since this tab last kept its workspace.
