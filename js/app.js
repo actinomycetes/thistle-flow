@@ -16,7 +16,7 @@ import { renderProperties } from './properties.js';
 import { FigureView, batchGrid } from './figureview.js';
 import { CompPreview } from './compview.js';
 import { APP_NAME, APP_VERSION } from './version.js';
-import { sessionSupported, writeSession, readSession, clearSession } from './session.js';
+import { sessionSupported, openSessionChannel, writeSession, readSession, clearSession } from './session.js';
 
 const MODE_NAMES = { gating: 'Gating', comp: 'Compensation', layout: 'Layout', stats: 'Statistics', properties: 'Properties' };
 const fmtEvents = n => (n ? n.toLocaleString() : 'All');
@@ -151,7 +151,7 @@ const EMBEDDED = (() => { try { return window.top !== window.self; } catch { ret
 const KEEP = !EMBEDDED && sessionSupported() && !/[?&]nosession\b/.test(location.search);
 const fileKeys = new WeakMap(); // sample.source -> key of its stored copy
 let restoreDone = !KEEP, keptJSON = null, keepT = null, keepBusy = false, keepWarned = false, keptChangedElsewhere = false;
-const keptSessionChannel = KEEP && typeof BroadcastChannel === 'function' ? new BroadcastChannel('thistle-flow-session') : null;
+const keptSessionChannel = KEEP ? openSessionChannel() : null;
 if (keptSessionChannel) keptSessionChannel.onmessage = () => { keptChangedElsewhere = true; };
 
 function sessionMeta() {
@@ -2214,10 +2214,17 @@ function setupSplitters() {
   const w = pref.get('sidebarW', null), sh = pref.get('samplesH', null);
   if (w) side.style.width = w + 'px';
   if (sh) samples.style.height = sh + 'px';
+  let resizing = false;
   const drag = (el, onMove, onEnd) => el.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || resizing) return;
     e.preventDefault();
+    resizing = true;
     document.body.classList.add('resizing');
-    trackDrag(onMove, () => { document.body.classList.remove('resizing'); onEnd(); });
+    trackDrag(onMove, () => {
+      resizing = false;
+      document.body.classList.remove('resizing');
+      onEnd();
+    }, e);
   });
   drag($('#mainSplit'), e => { side.style.width = Math.max(180, Math.min(window.innerWidth * 0.6, e.clientX - side.getBoundingClientRect().left)) + 'px'; },
     () => pref.set('sidebarW', side.offsetWidth));

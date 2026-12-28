@@ -72,19 +72,38 @@ export function choose(title, message, buttons) {
 // Track a drag (mouse, trackpad, finger or pen: Pointer Events) until it is released. Safari/WebKit can miss the final mouseup
 // (e.g. when a popover closes as the drag starts), which left drags "stuck" to the pointer, so a
 // move with no button pressed, a lost window focus or a cancelled pointer also ends the drag.
+// Pass the pointerdown event to keep tracking when the pointer leaves the dragged element.
 // Returns a function that stops tracking without calling onEnd.
-export function trackDrag(onMove, onEnd) {
+export function trackDrag(onMove, onEnd, startEvent) {
+  const target = startEvent?.currentTarget, id = startEvent?.pointerId;
+  const matches = e => id === undefined || e.pointerId === id;
   let done = false;
   const off = () => {
-    window.removeEventListener('pointermove', move, true); window.removeEventListener('pointerup', end, true);
-    window.removeEventListener('pointercancel', end, true); window.removeEventListener('blur', end);
+    window.removeEventListener('pointermove', move, true);
+    window.removeEventListener('pointerup', pointerEnd, true);
+    window.removeEventListener('pointercancel', pointerEnd, true);
+    window.removeEventListener('blur', end);
     document.removeEventListener('visibilitychange', end);
+    target?.removeEventListener('lostpointercapture', pointerEnd);
+    if (target?.hasPointerCapture?.(id)) target.releasePointerCapture(id);
   };
   const end = e => { if (done) return; done = true; off(); onEnd(e); };
-  const move = e => { if (e.buttons === 0) end(e); else onMove(e); };
-  window.addEventListener('pointermove', move, true); window.addEventListener('pointerup', end, true);
-  window.addEventListener('pointercancel', end, true); window.addEventListener('blur', end);
+  const pointerEnd = e => { if (matches(e)) end(e); };
+  const move = e => {
+    if (!matches(e)) return;
+    if (e.buttons === 0) end(e); else onMove(e);
+  };
+  window.addEventListener('pointermove', move, true);
+  window.addEventListener('pointerup', pointerEnd, true);
+  window.addEventListener('pointercancel', pointerEnd, true);
+  window.addEventListener('blur', end);
   document.addEventListener('visibilitychange', end);
+  if (target) {
+    try {
+      target.setPointerCapture(id);
+      target.addEventListener('lostpointercapture', pointerEnd);
+    } catch { /* window listeners still track the drag if capture is unavailable */ }
+  }
   return () => { if (!done) { done = true; off(); } };
 }
 

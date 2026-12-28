@@ -338,14 +338,62 @@ test('all UI features work end to end', { timeout: 240000 }, async () => {
   assert.deepEqual(failed, [], 'all checks pass');
 });
 
+async function checkPaneResizing(page) {
+  for (const [divider, pane, dimension] of [['#mainSplit', '#sidebar', 'width'], ['#sideSplit', '#secSamples', 'height']]) {
+    const size = async () => (await page.locator(pane).boundingBox())[dimension];
+    const original = await size();
+    const handle = page.locator(divider);
+    await handle.evaluate(el => {
+      el.addEventListener('pointerdown', e => { el.dataset.dragPointer = e.pointerId; }, { once: true });
+    });
+    const centre = async () => {
+      const { x, y, width, height } = await handle.boundingBox();
+      return [x + width / 2, y + height / 2];
+    };
+    const [x, y] = await centre();
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    const captured = await handle.evaluate(el => el.hasPointerCapture(Number(el.dataset.dragPointer)));
+    await page.mouse.move(x + (dimension === 'width' ? 80 : 0), y + (dimension === 'height' ? 80 : 0), { steps: 4 });
+    await page.mouse.up();
+    assert.ok(await size() >= original + 75, divider + ' resizes its pane');
+    assert.ok(captured, divider + ' captures the pointer while dragging');
+    assert.equal(await page.locator('body.resizing').count(), 0, divider + ' stops resizing on release');
+    await page.mouse.dblclick(...await centre());
+    assert.ok(Math.abs(await size() - original) <= 1, divider + ' resets its pane');
+  }
+}
+
+test('pane resizing works when the browser denies session messaging and preferences', { timeout: 30000 }, async () => {
+  browser = browser || await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  try {
+    await page.addInitScript(() => {
+      window.BroadcastChannel = class {
+        constructor() { throw new DOMException('Messaging is unavailable here', 'SecurityError'); }
+      };
+      Object.defineProperty(window, 'localStorage', {
+        get() { throw new DOMException('Preferences are unavailable here', 'SecurityError'); },
+      });
+    });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.goto(BASE);
+    assert.deepEqual(errors, [], 'optional browser services must not abort startup');
+    assert.equal(await page.locator('.ws-tab.active').count(), 1);
+    await checkPaneResizing(page);
+  } finally { await page.close(); }
+});
+
 test('single-file build opens from disk and runs', { timeout: 120000 }, async () => {
   const { execFileSync } = await import('node:child_process');
   execFileSync(process.execPath, [path.join(ROOT, 'tools/build.mjs')], { stdio: 'ignore' });
   browser = browser || await chromium.launch();
-  const page = await browser.newPage();
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.goto('file://' + path.join(ROOT, 'dist/thistle-flow.html'));
+  await checkPaneResizing(page);
   await page.click('#btnDemo');
   await page.waitForSelector('.plot-card canvas');
   assert.equal(await page.evaluate(() => window.thistleFlow.ws.samples.length), 3);

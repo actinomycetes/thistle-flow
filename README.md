@@ -20,7 +20,7 @@ install. All processing happens on your computer and no data is uploaded.
 ```bash
 npm run build        # writes dist/thistle-flow.html
 ```
-Then double-click `dist/thistle-flow.html`. You can copy this one file (about 200 KB) to any lab PC. Its Help button links to the hosted manual.
+Open `dist/thistle-flow.html` in your browser. You can also download the ready-to-open `thistle-flow.html` file from [GitHub Releases](https://github.com/actinomycetes/thistle-flow/releases). The single file includes the app and its Help manual.
 
 **Option B: development server.** The app uses ES modules, so it needs `http://` instead of opening the file directly:
 ```bash
